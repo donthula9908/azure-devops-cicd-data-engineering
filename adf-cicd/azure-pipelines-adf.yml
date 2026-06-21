@@ -1,0 +1,146 @@
+# Azure Data Factory CI/CD Pipeline
+# Exports ARM template from ADF dev, validates, and deploys to staging → prod
+# Trigger: merge to main branch (after PR approval)
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - adf-pipelines/**
+      - adf-cicd/**
+
+variables:
+  - group: adf-cicd-secrets          # Key Vault linked variable group
+  - name: adfDevName
+    value: 'adf-retail-dev'
+  - name: adfStagingName
+    value: 'adf-retail-staging'
+  - name: adfProdName
+    value: 'adf-retail-prod'
+  - name: resourceGroup
+    value: 'rg-retail-data'
+  - name: armTemplateFile
+    value: '$(Build.ArtifactStagingDirectory)/ARMTemplateForFactory.json'
+
+stages:
+
+  # ── STAGE 1: Build — export ARM from ADF dev ──────────────────────────────
+  - stage: Build
+    displayName: 'Export ADF ARM Template'
+    jobs:
+      - job: ExportARM
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '18.x'
+
+          - script: npm install -g @azure/arm-datafactory
+            displayName: 'Install ADF publish tools'
+
+          - task: AzurePowerShell@5
+            displayName: 'Export ARM template from ADF Dev'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              ScriptType: 'InlineScript'
+              Inline: |
+                $armTemplate = Export-AzDataFactoryV2Template `
+                  -ResourceGroupName "$(resourceGroup)" `
+                  -DataFactoryName "$(adfDevName)" `
+                  -OutputFolder "$(Build.ArtifactStagingDirectory)"
+                Write-Host "Exported ARM template to $(Build.ArtifactStagingDirectory)"
+              azurePowerShellVersion: 'LatestVersion'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'adf-arm-template'
+
+  # ── STAGE 2: Deploy to Staging ────────────────────────────────────────────
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - deployment: DeployToStaging
+        environment: 'staging'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: adf-arm-template
+
+                - task: AzurePowerShell@5
+                  displayName: 'Stop ADF triggers before deploy'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    ScriptType: 'FilePath'
+                    ScriptPath: '$(Pipeline.Workspace)/adf-arm-template/PrePostDeploymentScript.ps1'
+                    ScriptArguments: >
+                      -DataFactoryName "$(adfStagingName)"
+                      -ResourceGroupName "$(resourceGroup)"
+                      -armTemplate "$(Pipeline.Workspace)/adf-arm-template/ARMTemplateForFactory.json"
+                      -ActiveTriggerNames "tr_daily_0400,tr_hourly_ingest"
+                      -predeployment $true
+                    azurePowerShellVersion: 'LatestVersion'
+
+                - task: AzureResourceManagerTemplateDeployment@3
+                  displayName: 'Deploy ARM to Staging ADF'
+                  inputs:
+                    deploymentScope: 'Resource Group'
+                    azureResourceManagerConnection: '$(azureServiceConnection)'
+                    resourceGroupName: '$(resourceGroup)'
+                    location: 'East US'
+                    templateLocation: 'Linked artifact'
+                    csmFile: '$(Pipeline.Workspace)/adf-arm-template/ARMTemplateForFactory.json'
+                    csmParametersFile: 'adf-cicd/arm-parameters-staging.json'
+                    deploymentMode: 'Incremental'
+
+                - task: AzurePowerShell@5
+                  displayName: 'Restart ADF triggers after deploy'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    ScriptType: 'FilePath'
+                    ScriptPath: '$(Pipeline.Workspace)/adf-arm-template/PrePostDeploymentScript.ps1'
+                    ScriptArguments: >
+                      -DataFactoryName "$(adfStagingName)"
+                      -ResourceGroupName "$(resourceGroup)"
+                      -armTemplate "$(Pipeline.Workspace)/adf-arm-template/ARMTemplateForFactory.json"
+                      -ActiveTriggerNames "tr_daily_0400,tr_hourly_ingest"
+                      -predeployment $false
+                    azurePowerShellVersion: 'LatestVersion'
+
+  # ── STAGE 3: Deploy to Prod (manual gate) ─────────────────────────────────
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn: DeployStaging
+    condition: succeeded()
+    jobs:
+      - deployment: DeployToProd
+        environment: 'production'              # Requires manual approval in Azure DevOps
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: adf-arm-template
+
+                - task: AzureResourceManagerTemplateDeployment@3
+                  displayName: 'Deploy ARM to Production ADF'
+                  inputs:
+                    deploymentScope: 'Resource Group'
+                    azureResourceManagerConnection: '$(azureServiceConnection)'
+                    resourceGroupName: '$(resourceGroup)'
+                    location: 'East US'
+                    templateLocation: 'Linked artifact'
+                    csmFile: '$(Pipeline.Workspace)/adf-arm-template/ARMTemplateForFactory.json'
+                    csmParametersFile: 'adf-cicd/arm-parameters-prod.json'
+                    deploymentMode: 'Incremental'

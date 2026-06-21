@@ -1,0 +1,120 @@
+# Databricks Asset Bundle (DAB) — bundle definition
+# Deploys notebooks, jobs, and cluster configs across dev/staging/prod
+# Run: databricks bundle deploy --target prod
+
+bundle:
+  name: retail-data-platform
+
+workspace:
+  host: ${var.databricks_host}
+
+variables:
+  databricks_host:
+    description: "Databricks workspace URL"
+  environment:
+    description: "Deployment environment"
+    default: dev
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: ${var.databricks_host}
+    variables:
+      environment: dev
+    run_as:
+      service_principal_name: "sp-databricks-dev"
+
+  staging:
+    mode: production
+    workspace:
+      host: ${var.databricks_host}
+    variables:
+      environment: staging
+    run_as:
+      service_principal_name: "sp-databricks-staging"
+
+  prod:
+    mode: production
+    workspace:
+      host: ${var.databricks_host}
+    variables:
+      environment: prod
+    run_as:
+      service_principal_name: "sp-databricks-prod"
+
+resources:
+  jobs:
+    bronze_ingestion_job:
+      name: "[${var.environment}] Bronze Ingestion — Daily"
+      schedule:
+        quartz_cron_expression: "0 0 4 * * ?"
+        timezone_id: "UTC"
+        pause_status: UNPAUSED
+      email_notifications:
+        on_failure:
+          - ndonthula3@gmail.com
+      tasks:
+        - task_key: ingest_sales_orders
+          notebook_task:
+            notebook_path: ./notebooks/bronze/ingest_raw_data
+            base_parameters:
+              env: "${var.environment}"
+              execution_date: "{{job.start_time.iso_date}}"
+          job_cluster_key: bronze_cluster
+          retry_on_timeout: true
+          max_retries: 2
+          timeout_seconds: 3600
+
+        - task_key: ingest_customers
+          depends_on:
+            - task_key: ingest_sales_orders
+          notebook_task:
+            notebook_path: ./notebooks/bronze/ingest_raw_data
+            base_parameters:
+              env: "${var.environment}"
+              table: "customers"
+          job_cluster_key: bronze_cluster
+
+    silver_transformation_job:
+      name: "[${var.environment}] Silver Transformation — Daily"
+      schedule:
+        quartz_cron_expression: "0 30 5 * * ?"
+        timezone_id: "UTC"
+        pause_status: UNPAUSED
+      tasks:
+        - task_key: run_silver_pipeline
+          notebook_task:
+            notebook_path: ./notebooks/silver/run_silver_pipeline
+            base_parameters:
+              env: "${var.environment}"
+          job_cluster_key: silver_cluster
+
+  clusters:
+    bronze_cluster:
+      new_cluster:
+        spark_version: "14.3.x-scala2.12"
+        node_type_id: Standard_DS3_v2
+        autoscale:
+          min_workers: 2
+          max_workers: 8
+        spark_conf:
+          spark.sql.extensions: "io.delta.sql.DeltaSparkSessionExtension"
+          spark.sql.catalog.spark_catalog: "org.apache.spark.sql.delta.catalog.DeltaCatalog"
+        azure_attributes:
+          first_on_demand: 1
+          availability: SPOT_WITH_FALLBACK_AZURE
+
+    silver_cluster:
+      new_cluster:
+        spark_version: "14.3.x-scala2.12"
+        node_type_id: Standard_DS4_v2
+        autoscale:
+          min_workers: 4
+          max_workers: 16
+        spark_conf:
+          spark.sql.shuffle.partitions: "200"
+          spark.sql.extensions: "io.delta.sql.DeltaSparkSessionExtension"
+        azure_attributes:
+          availability: SPOT_WITH_FALLBACK_AZURE

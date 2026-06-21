@@ -1,0 +1,132 @@
+# dbt CI/CD Pipeline — Azure DevOps
+# CI: slim run on PR (only changed models + their downstream dependencies)
+# CD: full dbt build + test on merge to main
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - models/**
+      - macros/**
+      - seeds/**
+      - dbt_project.yml
+      - packages.yml
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  - group: dbt-cicd-secrets
+  - name: dbtVersion
+    value: '1.7.4'
+  - name: pythonVersion
+    value: '3.11'
+
+stages:
+
+  # ── PR CI: slim build — only changed models ────────────────────────────────
+  - stage: CI
+    displayName: 'dbt Slim CI (PR)'
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: dbtSlimCI
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: pip install dbt-snowflake==$(dbtVersion) sqlfluff
+            displayName: 'Install dbt + sqlfluff'
+
+          - script: dbt deps
+            displayName: 'dbt deps'
+            env:
+              DBT_PROFILES_DIR: $(System.DefaultWorkingDirectory)
+
+          - script: |
+              # Download production manifest for state comparison
+              az storage blob download \
+                --account-name "$(storageAccount)" \
+                --container-name "dbt-artifacts" \
+                --name "prod/manifest.json" \
+                --file "$(System.DefaultWorkingDirectory)/prod_manifest.json" \
+                --auth-mode login
+            displayName: 'Download prod manifest for slim CI'
+            env:
+              AZURE_CLIENT_ID: $(azureClientId)
+              AZURE_CLIENT_SECRET: $(azureClientSecret)
+              AZURE_TENANT_ID: $(azureTenantId)
+
+          - script: |
+              # Lint changed SQL files
+              sqlfluff lint models/ --dialect snowflake --rules L001,L003,L010,L014,L016,L019
+            displayName: 'SQL Lint (sqlfluff)'
+            continueOnError: true
+
+          - script: |
+              # Slim CI: only build models that changed vs prod state
+              dbt build \
+                --select "state:modified+" \
+                --defer \
+                --state "$(System.DefaultWorkingDirectory)" \
+                --target ci
+            displayName: 'dbt slim build (changed models only)'
+            env:
+              DBT_PROFILES_DIR: $(System.DefaultWorkingDirectory)
+              SNOWFLAKE_ACCOUNT: $(snowflakeAccount)
+              SNOWFLAKE_USER: $(snowflakeUser)
+              SNOWFLAKE_PASSWORD: $(snowflakePassword)
+              SNOWFLAKE_ROLE: TRANSFORMER_CI
+              SNOWFLAKE_WAREHOUSE: DBT_CI_WH
+              SNOWFLAKE_DATABASE: RETAIL_CI
+
+  # ── CD: Full deploy on merge to main ──────────────────────────────────────
+  - stage: Deploy
+    displayName: 'dbt Production Deploy'
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: dbtProdDeploy
+        environment: 'dbt-production'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: '$(pythonVersion)'
+
+                - script: pip install dbt-snowflake==$(dbtVersion)
+                  displayName: 'Install dbt'
+
+                - script: dbt deps
+                  displayName: 'dbt deps'
+
+                - script: dbt source freshness
+                  displayName: 'Check source freshness'
+
+                - script: dbt build --target prod --full-refresh --select "tag:daily"
+                  displayName: 'dbt full build (prod)'
+                  env:
+                    SNOWFLAKE_ROLE: TRANSFORMER_PROD
+                    SNOWFLAKE_WAREHOUSE: DBT_PROD_WH
+                    SNOWFLAKE_DATABASE: RETAIL_PROD
+
+                - script: |
+                    dbt docs generate --target prod
+                    # Upload manifest to blob for slim CI state comparison
+                    az storage blob upload \
+                      --account-name "$(storageAccount)" \
+                      --container-name "dbt-artifacts" \
+                      --name "prod/manifest.json" \
+                      --file "target/manifest.json" \
+                      --overwrite \
+                      --auth-mode login
+                  displayName: 'Generate docs + upload manifest'
